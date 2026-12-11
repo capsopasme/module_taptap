@@ -1,0 +1,68 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 27.2.12479018  # r27c
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: NDK
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: shellcheck
+        run: shellcheck -s sh module/*.sh scripts/*.sh
+
+      - name: host tests
+        run: |
+          scripts/test-host.sh
+          # the daemon refuses to run, and its socket to answer, unless root
+          sudo -E env "PATH=$PATH" python3 tests/integration.py
+
+      - name: build
+        run: |
+          scripts/build.sh
+          echo "VERSION=$(sed -n 's/^version=//p' module/module.prop)" >> "$GITHUB_ENV"
+
+      - name: inspect
+        run: |
+          R="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          file build/taptapd
+          "$R/llvm-readelf" -dW build/taptapd | grep NEEDED
+          unzip -l dist/*.zip
+          # the tag and module.prop must agree
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "$VERSION" ]; then
+            echo "tag ${GITHUB_REF_NAME} != module.prop version $VERSION"; exit 1
+          fi
+          grep -q "\"version\": \"$VERSION\"" update.json || { echo "update.json is not at $VERSION"; exit 1; }
+
+      # GitHub wraps every artifact in a zip of its own: uploading the module's files (not the
+      # module zip) makes that download the flashable zip itself. customize.sh sets permissions.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taptap-${{ env.VERSION }}-flashable
+          path: dist/module/
+          if-no-files-found: error
+
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: .github/release-notes/${{ env.VERSION }}.md
+          files: |
+            dist/*.zip
+            dist/*.sha256

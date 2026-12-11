@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>TapTap 背部轻敲</title>
+<style>
+:root{
+  --bg:#f3f5f2;--card:#fff;--fg:#1a1f1b;--sub:#66726a;--line:#e2e7e2;
+  --acc:#2e7d57;--acc-soft:#e3f1e9;--warn:#a9601a;--warn-soft:#fbefe1;--bad:#b3261e;
+  --r:18px;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e1210;--card:#161b18;--fg:#e4eae5;--sub:#8e9b93;--line:#252e29;
+  --acc:#62c08f;--acc-soft:#1b2a22;--warn:#e6a35c;--warn-soft:#2c2318;--bad:#f2b8b5;
+}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+main{max-width:560px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 14px) 14px 40px}
+header{display:flex;align-items:center;justify-content:space-between;margin:4px 4px 14px}
+header h1{font-size:22px;margin:0;font-weight:650;letter-spacing:.3px}
+.chip{font-size:12px;padding:3px 10px;border-radius:99px;background:var(--line);color:var(--sub)}
+.chip.ok{background:var(--acc-soft);color:var(--acc)}
+.chip.bad{background:var(--warn-soft);color:var(--warn)}
+.card{background:var(--card);border-radius:var(--r);padding:16px;margin-bottom:12px;border:1px solid var(--line)}
+.hero .top{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.hero .state{font-size:19px;font-weight:650}
+.hero .state.off{color:var(--sub)}
+.meta{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+.meta div{background:var(--bg);border-radius:12px;padding:8px 6px;text-align:center}
+.meta b{display:block;font-size:17px;font-variant-numeric:tabular-nums}
+.meta span{font-size:11px;color:var(--sub)}
+.last{font-size:12.5px;color:var(--sub);margin-top:10px;word-break:break-all}
+h2{font-size:15px;margin:0 0 2px}
+.sub{font-size:12.5px;color:var(--sub);margin:0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.head+.row{border-top:0}
+.row .t{flex:1;min-width:0}
+.row .t b{font-weight:600;font-size:14.5px}
+.row .t .sub{margin-top:1px}
+select{font:inherit;font-size:14px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:7px 28px 7px 10px;
+  appearance:none;-webkit-appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--sub) 50%),linear-gradient(135deg,var(--sub) 50%,transparent 50%);
+  background-position:calc(100% - 15px) 52%,calc(100% - 10px) 52%;background-size:5px 5px;background-repeat:no-repeat;max-width:150px}
+.sw{position:relative;width:50px;height:30px;flex:none}
+.sw input{opacity:0;width:0;height:0;position:absolute}
+.sw i{position:absolute;inset:0;border-radius:99px;background:var(--line);transition:.2s}
+.sw i::after{content:"";position:absolute;left:3px;top:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:.2s}
+.sw input:checked+i{background:var(--acc)}
+.sw input:checked+i::after{transform:translateX(20px)}
+.sw input:disabled+i{opacity:.45}
+.rng{padding:8px 0 4px}
+.rng label{display:flex;justify-content:space-between;font-size:13.5px;color:var(--sub)}
+.rng output{font-weight:650;font-variant-numeric:tabular-nums;color:var(--acc)}
+input[type=range]{width:100%;accent-color:var(--acc);margin:6px 0 0}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+button{font:inherit;font-size:14px;border:0;border-radius:12px;padding:8px 13px;background:var(--acc-soft);color:var(--acc);font-weight:600;flex:none}
+button.ghost{background:var(--bg);color:var(--fg)}
+button.small{font-size:13px;padding:7px 10px}
+button:disabled{opacity:.5}
+.warn{background:var(--warn-soft);color:var(--warn);border-radius:12px;padding:9px 12px;font-size:13px;margin-bottom:12px;display:none}
+.head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px}
+.head .sub{text-align:right}
+dialog{border:0;border-radius:var(--r);padding:0;width:min(560px,94vw);background:var(--card);color:var(--fg)}
+dialog::backdrop{background:#0008}
+dialog pre{margin:0;padding:14px;max-height:65vh;overflow:auto;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-all}
+dialog .bar{display:flex;gap:8px;justify-content:flex-end;padding:10px 14px;border-top:1px solid var(--line)}
+.foot{font-size:12px;color:var(--sub);text-align:center;margin-top:18px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>背部轻敲</h1><span id="run" class="chip">连接中…</span></header>
+
+  <div id="warn" class="warn"></div>
+
+  <section class="card hero">
+    <div class="top">
+      <div><div id="state" class="state">—</div><div id="sensor" class="sub">—</div></div>
+      <label class="sw"><input id="ENABLED" type="checkbox"><i></i></label>
+    </div>
+    <div class="meta">
+      <div><b id="c_dbl">-</b><span>双击</span></div>
+      <div><b id="c_tpl">-</b><span>三击</span></div>
+      <div><b id="c_exec">-</b><span>已执行</span></div>
+      <div><b id="c_block">-</b><span>已拦截</span></div>
+    </div>
+    <div id="last" class="last"></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>亮屏</h2><p class="sub">屏幕上有手指时不触发</p></div>
+    <div class="row"><div class="t"><b>双击</b></div><select id="ON_DOUBLE"></select><button class="small ghost" data-test="ON_DOUBLE">试一下</button></div>
+    <div class="row"><div class="t"><b>三击</b></div><select id="ON_TRIPLE"></select><button class="small ghost" data-test="ON_TRIPLE">试一下</button></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>息屏</h2><p class="sub">付款码 / 扫一扫：点亮 → 指纹 → 直接显示</p></div>
+    <div class="row"><div class="t"><b>双击</b></div><select id="OFF_DOUBLE"></select><button class="small ghost" data-sim="2">锁屏试</button></div>
+    <div class="row"><div class="t"><b>三击</b></div><select id="OFF_TRIPLE"></select><button class="small ghost" data-sim="3">锁屏试</button></div>
+  </section>
+
+  <section class="card">
+    <h2>选项</h2>
+    <div class="row">
+      <div class="t"><b>识别成功轻震</b><p class="sub">系统触感关闭时也会震</p></div>
+      <select id="HAPTIC_EFFECT">
+        <option value="0">轻点</option><option value="2">滴答</option><option value="1">双击</option><option value="5">重击</option>
+      </select>
+      <label class="sw"><input id="HAPTIC" type="checkbox"><i></i></label>
+    </div>
+    <div class="row">
+      <div class="t"><b>亮屏防误触</b><p class="sub">手指在屏幕上、或刚抬起不久时忽略敲击</p></div>
+      <label class="sw"><input id="TOUCH_CHECK" type="checkbox"><i></i></label>
+    </div>
+    <div class="rng" id="deb_box">
+      <label>手指抬起后多久内忽略<output id="deb_out">1000 ms</output></label>
+      <input id="TOUCH_DEBOUNCE_MS" type="range" min="0" max="2000" step="100">
+    </div>
+    <div class="row">
+      <div class="t"><b>息屏口袋检测</b><p class="sub">在口袋里或屏幕朝下扣着时忽略敲击</p></div>
+      <label class="sw"><input id="POCKET_CHECK" type="checkbox"><i></i></label>
+    </div>
+    <div class="row">
+      <div class="t"><b>记录日志</b><p class="sub">每次敲击一行，总量不超过 256 KB</p></div>
+      <label class="sw"><input id="LOG" type="checkbox"><i></i></label>
+    </div>
+    <div class="btns">
+      <button id="logbtn" class="ghost">查看日志</button>
+      <button id="clearbtn" class="ghost">清空日志</button>
+      <button id="diagbtn" class="ghost">诊断信息</button>
+    </div>
+  </section>
+
+  <p class="foot">敲击由传感器中枢里的小米算法识别，手机平时不会因本模块被唤醒。<br>
+    命令行：<span style="font-family:ui-monospace,monospace">taptapd status | set | test | sim | log</span></p>
+</main>
+
+<dialog id="dlg"><pre id="dlgpre"></pre><div class="bar"><button id="copybtn" class="ghost">复制</button><button id="closebtn">关闭</button></div></dialog>
+
+<script>
+const CLI = '/data/adb/modules/taptap/bin/taptapd';
+const ACTS = [
+  ['none', '无'], ['ocr', '识别屏幕文字'], ['wechat_scan', '微信扫一扫'], ['wechat_pay', '微信付款码'],
+  ['alipay_scan', '支付宝扫一扫'], ['alipay_pay', '支付宝付款码'], ['play_pause', '播放/暂停']
+];
+const LABEL = Object.fromEntries(ACTS);
+const SLOTS = ['ON_DOUBLE', 'ON_TRIPLE', 'OFF_DOUBLE', 'OFF_TRIPLE'];
+const SWITCHES = ['ENABLED', 'HAPTIC', 'TOUCH_CHECK', 'POCKET_CHECK', 'LOG'];
+const $ = id => document.getElementById(id);
+let S = null, seq = 0, pending = 0, gen = 0, timer = 0, sysWarn = '';
+
+function exec(cmd) {
+  return new Promise(res => {
+    const cb = '__tt' + (++seq) + '_' + Date.now();
+    window[cb] = (code, out, err) => { delete window[cb]; res({ code, out: out || '', err: err || '' }); };
+    try { ksu.exec(cmd, '{}', cb); } catch (e) { delete window[cb]; res({ code: -1, out: '', err: String(e) }); }
+  });
+}
+function toast(m) { try { ksu.toast(m); } catch (e) { console.log(m); } }
+function esc(s) { return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
+
+for (const k of SLOTS) {
+  const sel = $(k);
+  for (const [id, label] of ACTS) {
+    if (k.startsWith('OFF') && id === 'ocr') continue;
+    const o = document.createElement('option');
+    o.value = id; o.textContent = label;
+    sel.appendChild(o);
+  }
+}
+
+async function refresh() {
+  if (pending) return;
+  const g = gen;
+  const r = await exec(CLI + ' status');
+  if (g !== gen || pending) return;  // a change started meanwhile: this answer may predate it
+  const line = r.out.trim().split('\n').pop();
+  try { S = JSON.parse(line); } catch (e) {
+    $('run').textContent = typeof ksu === 'undefined' ? '预览模式' : '读取失败';
+    $('run').className = 'chip bad';
+    return;
+  }
+  render();
+}
+
+function ago(s) {
+  if (s < 0) return '';
+  if (s < 60) return s + ' 秒前';
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+  return Math.floor(s / 86400) + ' 天前';
+}
+
+function render() {
+  const s = S, c = s.config || {};
+  const run = s.running;
+  $('run').textContent = run ? '运行中' : '未运行';
+  $('run').className = 'chip ' + (run ? 'ok' : 'bad');
+
+  const on = !!+c.ENABLED;
+  const any = SLOTS.some(k => c[k] && c[k] !== 'none');
+  const st = $('state');
+  st.textContent = !run ? '守护进程未运行' : !on ? '已暂停' : !any ? '未绑定动作' : '正在等待敲击';
+  st.className = 'state' + (run && on && any ? '' : ' off');
+  if (run && s.sensor) {
+    const sn = s.sensor;
+    $('sensor').textContent = sn.found
+      ? (sn.name.replace(/\s+/g, ' ') + (sn.wakeup ? ' · 息屏可用' : ' · 非唤醒版') + (sn.registered ? ' · 已注册' : ' · 未注册'))
+      : '未找到背部轻敲传感器';
+  } else {
+    $('sensor').textContent = '重启后自动启动；也可以点「诊断信息」查看';
+  }
+  const n = s.counts || {};
+  $('c_dbl').textContent = n.double ?? '-';
+  $('c_tpl').textContent = n.triple ?? '-';
+  $('c_exec').textContent = n.executed ?? '-';
+  $('c_block').textContent = n.touch === undefined ? '-' : (n.touch + n.pocket);
+  $('last').textContent = s.last ? '最近：' + s.last + (s.last_ago >= 0 ? '（' + ago(s.last_ago) + '）' : '') : '';
+
+  for (const k of SLOTS) if (document.activeElement !== $(k) && c[k]) $(k).value = c[k];
+  for (const k of SWITCHES) if (document.activeElement !== $(k)) $(k).checked = !!+c[k];
+  if (document.activeElement !== $('HAPTIC_EFFECT')) $('HAPTIC_EFFECT').value = String(c.HAPTIC_EFFECT ?? 0);
+  if (document.activeElement !== $('TOUCH_DEBOUNCE_MS')) $('TOUCH_DEBOUNCE_MS').value = c.TOUCH_DEBOUNCE_MS ?? 1000;
+  $('deb_out').textContent = $('TOUCH_DEBOUNCE_MS').value + ' ms';
+  $('deb_box').style.opacity = $('TOUCH_CHECK').checked ? 1 : .45;
+  $('HAPTIC_EFFECT').disabled = !$('HAPTIC').checked;
+
+  const w = [];
+  if (sysWarn) w.push(sysWarn);
+  if (run && s.sensor && s.sensor.found && !s.sensor.wakeup) w.push('只找到非唤醒版传感器：息屏时敲击不会响应');
+  if (run && s.touch && !s.touch.found) w.push('未找到触摸屏：亮屏防误触不可用');
+  if (run && s.pocket && !s.pocket.found) w.push('未找到口袋传感器：息屏口袋检测不可用');
+  if (n.failed) w.push(`有 ${n.failed} 次动作执行失败，详见日志`);
+  $('warn').style.display = w.length ? 'block' : 'none';
+  $('warn').innerHTML = w.map(x => '⚠ ' + esc(x)).join('<br>');
+}
+
+async function set(kv, okMsg) {
+  pending++; gen++;
+  let r;
+  try { r = await exec(CLI + ' set ' + kv); } finally { pending--; gen++; }
+  const msg = (r.out || r.err).trim();
+  if (r.code !== 0) toast('失败：' + (msg.replace(/^error:\s*/, '') || r.code));
+  else if (okMsg) toast(okMsg);
+  refresh();
+}
+
+for (const k of SLOTS) $(k).onchange = e => set(k + '=' + e.target.value, '已保存');
+for (const k of SWITCHES) $(k).onchange = e => set(k + '=' + (e.target.checked ? 1 : 0));
+$('HAPTIC_EFFECT').onchange = async e => {
+  await set('HAPTIC_EFFECT=' + e.target.value);
+  exec('cmd vibrator_manager synced -f prebaked ' + (+e.target.value) + ' >/dev/null 2>&1');
+};
+$('TOUCH_DEBOUNCE_MS').oninput = e => { $('deb_out').textContent = e.target.value + ' ms'; };
+$('TOUCH_DEBOUNCE_MS').onchange = e => set('TOUCH_DEBOUNCE_MS=' + (+e.target.value));
+
+document.querySelectorAll('[data-test]').forEach(b => b.onclick = async () => {
+  const act = $(b.dataset.test).value;
+  if (act === 'none') return toast('先选择一个动作');
+  b.disabled = true;
+  const r = await exec(CLI + ' test ' + act);
+  b.disabled = false;
+  const msg = r.out.trim();
+  if (r.code !== 0) toast(msg.includes('未运行') ? '守护进程未运行' : '失败：' + msg.replace(/^error:\s*/, ''));
+  setTimeout(refresh, 800);
+});
+
+document.querySelectorAll('[data-sim]').forEach(b => b.onclick = async () => {
+  const slot = b.dataset.sim === '2' ? 'OFF_DOUBLE' : 'OFF_TRIPLE';
+  if ($(slot).value === 'none') return toast('先选择一个动作');
+  const r = await exec(CLI + ' sim ' + b.dataset.sim + ' 8');
+  if (r.code !== 0) return toast(r.out.includes('未运行') ? '守护进程未运行' : '失败：' + r.out.trim());
+  toast('8 秒后模拟一次' + (b.dataset.sim === '2' ? '双击' : '三击') + '：现在按电源键锁屏');
+});
+
+function showText(t) { $('dlgpre').textContent = t; $('dlg').showModal(); }
+$('closebtn').onclick = () => $('dlg').close();
+$('copybtn').onclick = async () => {
+  const t = $('dlgpre').textContent;
+  try { await navigator.clipboard.writeText(t); toast('已复制'); return; } catch (e) {}
+  const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); toast('已复制'); } catch (e) { toast('复制失败'); }
+  ta.remove();
+};
+$('logbtn').onclick = async () => { const r = await exec(CLI + ' log 200'); showText(r.out.trim() || '（空）'); };
+$('clearbtn').onclick = async () => { await exec(CLI + ' log-clear'); toast('日志已清空'); };
+$('diagbtn').onclick = async () => {
+  const r = await exec(`${CLI} version; echo; ${CLI} probe; echo; echo "系统背部轻敲：$(settings get system back_double_tap) / $(settings get system back_triple_tap)"; ` +
+    `echo "HyperOS：$(getprop ro.mi.os.version.incremental) Android $(getprop ro.build.version.release)"; echo; ${CLI} status; echo; ${CLI} log 40`);
+  showText((r.out + r.err).trim());
+};
+
+async function checkSystem() {
+  const r = await exec('echo "$(settings get system back_double_tap) $(settings get system back_triple_tap)"');
+  const v = r.out.trim().split(/\s+/).filter(x => x && x !== 'null' && x !== 'none');
+  sysWarn = v.length ? '系统设置里的「背部轻敲」也开着，会和本模块同时触发。请在系统设置里搜索「背部轻敲」并关闭' : '';
+  if (S) render();
+}
+
+function loop() {
+  clearInterval(timer);
+  if (document.visibilityState === 'visible') { refresh(); timer = setInterval(refresh, 3000); }
+}
+document.addEventListener('visibilitychange', loop);
+loop();
+checkSystem();
+</script>
+</body>
+</html>

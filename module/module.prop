@@ -1,0 +1,7 @@
+id=taptap
+name=TapTap 背部轻敲
+version=v1.0.0
+versionCode=10000
+author=capsopasme
+description=背部双击 / 三击，亮屏和息屏分别绑定动作（识别屏幕文字、微信 / 支付宝扫一扫和付款码、播放暂停）。传感器中枢识别，平时零唤醒。安装后重启生效。
+updateJson=https://raw.githubusercontent.com/capsopasme/module_taptap/main/update.json
