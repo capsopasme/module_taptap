@@ -36,7 +36,8 @@ HyperOS 自带的背部轻敲是**传感器中枢（SSC）里的小米算法** `
 1. 安装模块 → 重启。安装时会检测传感器、触摸屏和屏幕节点；如果系统设置里的“背部轻敲”也开着会提示（两者会同时触发，建议关掉系统的）。
 2. KernelSU 管理器 → 本模块 → **WebUI**：绑定动作、“试一下”（立即执行）、“锁屏试”（8 秒后模拟一次敲击，先按电源键锁屏，用来验证息屏流程）、开关轻震 / 防误触、看日志。
 3. 管理器里的“执行”按钮：守护进程没在运行时 = 原地热启动（不用重启）；在运行时 = 暂停 / 恢复。
-4. `service.sh` 是守护进程的看护者：传感器服务重启导致守护进程退出（退出码 75）时，按 1 / 2 / 4 / 8 / 15 秒退避重新启动；连续 3 次很快就崩溃则停止，避免空转耗电。手机没有 dbtap 传感器（退出码 2）时不重试。
+4. `service.sh` 是守护进程的看护者：传感器服务重启导致守护进程退出（退出码 75）时，按 1 / 2 / 4 / 8 / 15 秒退避重新启动；连续 3 次很快就崩溃则停止，避免空转耗电。手机没有 dbtap 传感器（退出码 2）时不重试。给 `service.sh` 发 SIGTERM 会让它退出；PID 文件只由它自己的那份 `service.sh` 删除。
+5. 守护进程启动时如果传感器服务还没起来（软重启），会一边等（每一步最多 30 秒）一边继续应答 `ping` / `quit` / `status`（后者返回 `starting:true`）并响应 SIGTERM，所以此时再点“执行”或再启动一份 `service.sh` 不会误判成卡死。第二份 `service.sh` 看到“有看护者且守护进程能应答”就直接退出；守护进程无响应（卡死）或二进制已被覆盖，才会换掉旧的看护者和守护进程。
 
 命令行（root）：
 
@@ -50,7 +51,7 @@ $T log 50                         # 最近 50 行日志
 $T probe                          # 检测传感器 / 触摸屏 / 屏幕节点
 ```
 
-配置文件 `/data/adb/taptap/config.conf`（`set` 会校验后原子写入；v1 的配置文件可直接沿用）：`ENABLED ON_DOUBLE ON_TRIPLE OFF_DOUBLE OFF_TRIPLE OFF_UNLOCK HAPTIC HAPTIC_EFFECT TOUCH_CHECK TOUCH_DEBOUNCE_MS POCKET_CHECK POCKET_TIMEOUT_MS QUIET_HOURS LOG LOG_PERSIST`。
+配置文件 `/data/adb/taptap/config.conf`（`set` 会校验后原子写入，并用数据目录上的文件锁把“读取、修改、保存”串成一步，WebUI 里连续点几个开关也不会互相覆盖；v1 的配置文件可直接沿用）：`ENABLED ON_DOUBLE ON_TRIPLE OFF_DOUBLE OFF_TRIPLE OFF_UNLOCK HAPTIC HAPTIC_EFFECT TOUCH_CHECK TOUCH_DEBOUNCE_MS POCKET_CHECK POCKET_TIMEOUT_MS QUIET_HOURS LOG LOG_PERSIST`。
 
 `OFF_UNLOCK` 决定打开应用 / 扫码 / 付款码时“解锁”这一步的顺序，息屏、或亮屏但停在锁屏界面时都适用：`preload`（默认，先启动页面再弹指纹，最快）、`unlock_first`（先解锁再启动）、`wake_only`（只点亮和启动，不请求解锁）。
 
@@ -67,7 +68,9 @@ $T probe                          # 检测传感器 / 触摸屏 / 屏幕节点
 | 支付宝付款码 | `com.eg.android.AlipayGphone/.FastStartActivity` + `alipayss://platformapi/startapp?appId=20000056&source=shortcut` |
 | 播放 / 暂停 | `cmd media_session dispatch play-pause` |
 
-打开应用的动作：息屏时先 `cmd input keyevent 224` 点亮，再启动页面，最后 `cmd window dismiss-keyguard` 弹出指纹；**亮屏但停在锁屏界面时，同样会请求解锁**（已经解锁时这一步是空操作）。某一步失败（例如应用没装）后面的步骤不再执行；任何一步 6 秒没结束会连同子进程一起结束。
+打开应用的动作：息屏时先 `cmd input keyevent 224` 点亮，再启动页面，最后 `cmd window dismiss-keyguard` 弹出指纹；**亮屏但停在锁屏界面时，同样会请求解锁**（已经解锁时这一步是空操作）。某一步失败（例如应用没装）后面的步骤不再执行；任何一步 6 秒没结束会连同子进程一起结束。默认顺序（`preload`）下最后那步“请求解锁”失败或超时，不算动作失败（页面已经打开），日志里注明“已忽略”。
+
+亮屏停在锁屏界面时，敲击走的是 **亮屏** 的绑定，不是息屏的：默认的亮屏双击是“识别屏幕文字”，锁屏上 Assistant 不响应。想在锁屏界面也能直接扫码 / 付款，把亮屏的绑定设成扫一扫或付款码即可。
 
 自定义应用的规格（`app:`）在写入配置前会严格校验（包名、Activity、用户号的字符集和长度），注入式的内容会被拒绝；启动命令用 `-n 包名/Activity`，不经过 shell。
 
@@ -98,6 +101,7 @@ ANDROID_NDK_HOME=/path/to/ndk scripts/build.sh   # → dist/taptap-vX.Y.Z.zip
 scripts/test-host.sh                             # 单元测试（配置、应用规格校验、日志环、免打扰时段、触摸区域、JSON）
 ANDROID_NDK_HOME=… sudo -E python3 tests/integration.py   # 用模拟传感器和模拟 cmd 跑完整流程
 sudo tests/service-test.sh                       # service.sh 的重启退避和崩溃上限
+ANDROID_NDK_HOME=… sudo -E python3 tests/supervisor.py    # service.sh + 真守护进程：单实例、启动中、卡死替换、信号
 ```
 
 守护进程只有一个源文件 `src/taptapd.c`。测试直接编译它（单元测试用 `#include`，集成测试用 `-D` 覆盖数据目录、`cmd` 路径和 sysfs 前缀），并开启 ASan / UBSan；`tests/fake_android.c` 是假的 `libandroid.so`（`ALooper` 基于 epoll，假的 dbtap 和口袋传感器）。

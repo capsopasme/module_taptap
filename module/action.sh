@@ -24,7 +24,6 @@ i=0
 while [ "$i" -lt 20 ]; do
   if "$BIN" ping >/dev/null 2>&1; then
     echo "▶ 已热启动守护进程（无需重启）"
-    "$BIN" get 2>/dev/null | head -n 1
     exit 0
   fi
   sleep 0.2

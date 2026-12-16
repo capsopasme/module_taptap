@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -92,6 +94,16 @@ extern char **environ;
  * so such a tap is old news. Wake-up events arrive at once and are never filtered. */
 #define STALE_EVENT_MS          1500
 #define HAPTIC_TIMEOUT_MS       4000
+/* While sensorservice is not up yet (soft reboot, early boot) the daemon retries STARTUP_TRIES
+ * times, STARTUP_STEP_MS apart, then exits 75 and service.sh retries with back-off. */
+#ifndef STARTUP_STEP_MS
+#define STARTUP_STEP_MS         2000
+#endif
+#ifndef STARTUP_TRIES
+#define STARTUP_TRIES           15
+#endif
+/* "age of the event unknown" (simulated taps, or an event without a timestamp) */
+#define AGE_UNKNOWN             (-1)
 #define POCKET_OCCLUDED_THRESH  4.0f
 
 #ifndef TFD_TIMER_CANCEL_ON_SET
@@ -730,6 +742,27 @@ static int cfg_load(struct config *c, char *first_err, size_t err_cap) {
     return 0;
 }
 
+/* Serializes the read-modify-write of config.conf between taptapd processes (WebUI toggles
+ * that are clicked in quick succession start several `taptapd set` at once). The lock is held
+ * on the data directory itself, so no lock file is left behind. Returns the fd to pass to
+ * cfg_unlock, or -1 (no lock: carry on, a lost update beats a stuck UI). */
+static int cfg_lock(void) {
+    mkdir(DATA_DIR, 0700);
+    int fd = open(DATA_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    for (int i = 0; i < 300; i++) { /* up to 3 s */
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        usleep(10000);
+    }
+    close(fd);
+    return -1;
+}
+
+static void cfg_unlock(int fd) {
+    if (fd >= 0) close(fd); /* closing drops the lock */
+}
+
 static int cfg_save(const struct config *c) {
     char out[4096];
     struct sbuf sb;
@@ -804,6 +837,16 @@ static int cfg_save(const struct config *c) {
         return -1;
     }
     return 0;
+}
+
+static void cfg_to_json(const struct config *c, struct sbuf *sb);
+
+/* What `status` prints when the daemon does not answer — or is still starting up. */
+static void status_offline_json(struct sbuf *sb, const struct config *c, bool starting) {
+    sb_printf(sb, "{\"running\":false,%s\"version\":\"%s\",\"config\":",
+              starting ? "\"starting\":true," : "", TAPTAP_VERSION);
+    cfg_to_json(c, sb);
+    sb_printf(sb, "}\n");
 }
 
 static void cfg_to_json(const struct config *c, struct sbuf *sb) {
@@ -1360,6 +1403,7 @@ struct action_runner {
     pid_t haptic_pid;
     int64_t haptic_deadline_ms;
     bool failed;
+    bool unlock_ignored; /* the closing dismiss-keyguard did not succeed; the action itself ran */
 
     /* Static storage for dynamically built app: start-activity argv */
     struct parsed_app app_buf;
@@ -1460,6 +1504,13 @@ static int action_launch_step(struct action_runner *ar) {
     return 0;
 }
 
+/* The dismiss-keyguard that closes a preloaded action is best effort: the app is already open,
+ * and when the phone was unlocked anyway there is nothing for it to do. */
+static bool step_is_soft(const struct action_runner *ar) {
+    return ar->step_idx > 0 && ar->step_idx == ar->step_count - 1 &&
+           ar->steps[ar->step_idx] == ARGV_DISMISS_KG;
+}
+
 /* Reap exited children; returns true if the active action just finished. */
 static bool action_reap(struct action_runner *ar) {
     bool finished = false;
@@ -1481,8 +1532,9 @@ static bool action_reap(struct action_runner *ar) {
         ar->child_pid = -1;
 
         if (rc != 0) {
+            if (step_is_soft(ar)) ar->unlock_ignored = true;
+            else ar->failed = true;
             ar->active = false;
-            ar->failed = true;
             finished = true;
         } else {
             ar->step_idx++;
@@ -1512,14 +1564,22 @@ static void action_timeout(struct action_runner *ar) {
     }
     int idx = ar->step_idx < 4 ? ar->step_idx : 3;
     ar->step_rc[idx] = 124;
-    ar->failed = true;
+    if (step_is_soft(ar)) ar->unlock_ignored = true;
+    else ar->failed = true;
     ar->active = false;
 }
 
 static void action_format_result(const struct action_runner *ar, struct sbuf *sb) {
     int64_t dur = now_mono_ms() - ar->start_ms;
     sb_printf(sb, "%s %s，%lldms", ar->failed ? "失败" : "完成", ar->label, (long long)dur);
-    if (!ar->failed) return;
+    if (!ar->failed) {
+        if (ar->unlock_ignored) {
+            int rc = ar->step_rc[ar->step_count - 1];
+            if (rc == 124) sb_printf(sb, "（请求解锁超时，已忽略）");
+            else sb_printf(sb, "（请求解锁退出码 %d，已忽略）", rc);
+        }
+        return;
+    }
     sb_printf(sb, "（");
     for (int i = 0; i < ar->step_count; i++) {
         const char *s1 = ar->steps[i][1] ? ar->steps[i][1] : "";
@@ -1557,6 +1617,7 @@ static struct {
     int sig_fd;
     int quiet_tfd;
     bool quiet_active;
+    bool quiet_armed; /* the alarm timer is set (timerfd_gettime cannot tell: an expiry stays after a disarm) */
 
     int wl_fd;
     int wul_fd;
@@ -1682,8 +1743,9 @@ static void sync_module_prop(void) {
     int wfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (wfd < 0) return;
     ssize_t wn = write(wfd, out, osb.len);
+    int prop_sync = (wn == (ssize_t)osb.len) ? fsync(wfd) : -1;
     close(wfd);
-    if (wn != (ssize_t)osb.len || rename(tmp_path, prop_path) != 0) {
+    if (wn != (ssize_t)osb.len || prop_sync != 0 || rename(tmp_path, prop_path) != 0) {
         unlink(tmp_path);
     }
 }
@@ -1696,14 +1758,17 @@ static void arm_quiet_timer(void) {
     if (g.quiet_tfd < 0) return;
     struct itimerspec its;
     memset(&its, 0, sizeof(its));
-    if (!g.cfg.quiet.enabled) {
+    /* No alarm (it would wake the AP at both boundaries) while paused or with nothing bound */
+    if (!g.cfg.quiet.enabled || !g.cfg.enabled || !cfg_has_any_action(&g.cfg)) {
         g.quiet_active = false;
+        g.quiet_armed = false;
         timerfd_settime(g.quiet_tfd, 0, &its, NULL);
         return;
     }
     time_t now = time(NULL);
     time_t next = 0;
     g.quiet_active = quiet_is_active_at(&g.cfg.quiet, now, &next);
+    g.quiet_armed = next > 0;
     if (next > 0) {
         its.it_value.tv_sec = next;
         its.it_value.tv_nsec = 50000000; /* +50ms guard past boundary second */
@@ -1773,6 +1838,12 @@ static void execute_action(const char *act_str, bool screen_on) {
         return;
     }
     g.runner.start_ms = now_mono_ms();
+    if (g.runner.haptic_pid > 0) {
+        /* action_prepare kept the previous one's pid; it would lose its timeout otherwise */
+        kill(-g.runner.haptic_pid, SIGKILL);
+        waitpid(g.runner.haptic_pid, NULL, WNOHANG);
+        g.runner.haptic_pid = -1;
+    }
     if (g.cfg.haptic) {
         g.runner.haptic_pid = spawn_haptic(g.cfg.haptic_effect);
         if (g.runner.haptic_pid > 0) {
@@ -1802,7 +1873,7 @@ static void handle_tap(int tap_type, bool simulated, int64_t age_ms) {
     size_t pl = (size_t)snprintf(prefix, sizeof(prefix), "%s%s %s(dpms=%s bl=%d br=%d)",
                                  simulated ? "模拟" : "", tap_name, ss.on ? "亮屏" : "息屏",
                                  ss.dpms[0] ? ss.dpms : "?", ss.bl_power, ss.brightness);
-    if (age_ms >= 0 && pl < sizeof(prefix)) {
+    if (age_ms != AGE_UNKNOWN && pl < sizeof(prefix)) {
         /* How long the sensor event waited before we read it: shows whether the hub ever lags. */
         snprintf(prefix + pl, sizeof(prefix) - pl, " 事件延迟 %lldms", (long long)age_ms);
     }
@@ -1897,22 +1968,20 @@ static void daemon_cleanup(void) {
     log_close_file();
 }
 
-static void handle_client(int cfd) {
+/* Reads the request line of an accepted control connection into req. Only root may talk to the
+ * daemon: returns false (nothing read) for anyone else. */
+static bool client_read_request(int cfd, char *req, size_t cap) {
     struct timeval tv = { .tv_sec = 0, .tv_usec = 300000 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     struct ucred cred;
     socklen_t clen = sizeof(cred);
-    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) {
-        close(cfd);
-        return;
-    }
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) return false;
 
-    char req[MAX_CMD_LEN];
     size_t rlen = 0;
-    while (rlen + 1 < sizeof(req)) {
-        ssize_t n = read(cfd, req + rlen, sizeof(req) - 1 - rlen);
+    while (rlen + 1 < cap) {
+        ssize_t n = read(cfd, req + rlen, cap - 1 - rlen);
         if (n <= 0) break;
         rlen += (size_t)n;
         if (memchr(req, '\n', rlen)) break;
@@ -1920,6 +1989,15 @@ static void handle_client(int cfd) {
     req[rlen] = '\0';
     char *nl = strchr(req, '\n');
     if (nl) *nl = '\0';
+    return true;
+}
+
+static void handle_client(int cfd) {
+    char req[MAX_CMD_LEN];
+    if (!client_read_request(cfd, req, sizeof(req))) {
+        close(cfd);
+        return;
+    }
 
     /* Streaming RAM ring log command */
     if (strcmp(req, "log") == 0 || strncmp(req, "log ", 4) == 0) {
@@ -1986,6 +2064,7 @@ static void handle_client(int cfd) {
                   g.dbtap_wake ? "true" : "false",
                   g.dbtap_nonwake ? "true" : "false");
         sb_printf(&sb, "\"quiet_active\":%s,", g.quiet_active ? "true" : "false");
+        sb_printf(&sb, "\"quiet_timer_armed\":%s,", g.quiet_armed ? "true" : "false");
         sb_printf(&sb, "\"pocket\":{\"found\":%s},", g.pocket_sensor ? "true" : "false");
         sb_printf(&sb, "\"touch\":{\"found\":%s,\"path\":\"%s\",\"name\":",
                   g.touch.fd >= 0 ? "true" : "false", g.touch.path);
@@ -2088,6 +2167,78 @@ static int send_cmd(const char *cmd, char *resp, size_t resp_cap, size_t *out_le
 }
 
 /* -------------------------------------------------------------------------- */
+/* Start-up wait for sensorservice                                            */
+/* -------------------------------------------------------------------------- */
+
+/* The only requests answered while the daemon is still starting: `ping` (so service.sh and the
+ * Action button see a live daemon), `quit`, and `status` (a JSON that says "starting"). Returns
+ * true when the daemon was asked to quit. */
+static bool startup_client(int cfd) {
+    char req[MAX_CMD_LEN];
+    if (!client_read_request(cfd, req, sizeof(req))) {
+        close(cfd);
+        return false;
+    }
+    char resp[2560];
+    struct sbuf sb;
+    sb_init(&sb, resp, sizeof(resp));
+    bool quit = false;
+    if (strcmp(req, "ping") == 0) {
+        sb_printf(&sb, "pong\n");
+    } else if (strcmp(req, "quit") == 0) {
+        sb_printf(&sb, "ok\n");
+        quit = true;
+    } else if (strcmp(req, "status") == 0) {
+        status_offline_json(&sb, &g.cfg, true);
+    } else {
+        sb_printf(&sb, "error: 守护进程正在启动，请稍后再试\n");
+    }
+    write_all_fd(cfd, resp, sb.len);
+    close(cfd);
+    return quit;
+}
+
+/* Sleeps up to ms — but keeps answering startup_client() requests and honours SIGTERM / SIGINT
+ * — so a daemon that waits for sensorservice never looks hung. Returns true when it should exit
+ * now (nothing is registered yet, so there is nothing to clean up). */
+static bool startup_wait(int ms) {
+    int64_t end = now_mono_ms() + ms;
+    for (;;) {
+        int64_t left = end - now_mono_ms();
+        if (left <= 0) return false;
+        struct pollfd pf[2] = {
+            { .fd = g.sock_fd, .events = POLLIN },
+            { .fd = g.sig_fd, .events = POLLIN },
+        };
+        int r = poll(pf, 2, left > INT_MAX ? INT_MAX : (int)left);
+        if (r < 0 && errno != EINTR) return false;
+        if (r <= 0) continue;
+        if (pf[1].revents & POLLIN) {
+            struct signalfd_siginfo si;
+            bool term = false;
+            while (read(g.sig_fd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) term = true;
+            }
+            if (term) {
+                log_msg("收到信号，退出（启动中）");
+                log_close_file();
+                return true;
+            }
+        }
+        if (pf[0].revents & POLLIN) {
+            int cfd;
+            while ((cfd = accept4(g.sock_fd, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+                if (startup_client(cfd)) {
+                    log_msg("收到退出命令（启动中）");
+                    log_close_file();
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Daemon Main Loop                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -2161,9 +2312,11 @@ static int run_daemon(void) {
     detect_moddir();
 
     char ebuf[192];
+    int cfg_lk = cfg_lock();
     if (cfg_load(&g.cfg, ebuf, sizeof(ebuf)) == 1) {
         cfg_save(&g.cfg);
     }
+    cfg_unlock(cfg_lk);
     log_sync_persist(g.cfg.log_persist);
     if (ebuf[0]) log_msg("配置有误（已用默认值）：%s", ebuf);
 
@@ -2192,16 +2345,16 @@ static int run_daemon(void) {
     g.looper = g_api.ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
 
     /* Resilient sensorservice connection (survives soft-reboot without false rc=2!) */
-    for (int i = 0; i < 15 && !g.mgr; i++) {
+    for (int i = 0; i < STARTUP_TRIES && !g.mgr; i++) {
         g.mgr = g_api.ASensorManager_getInstanceForPackage("taptapd");
-        if (!g.mgr) sleep(2);
+        if (!g.mgr && startup_wait(STARTUP_STEP_MS)) return 0;
     }
     if (!g.mgr) {
         log_msg("传感器服务暂未就绪（软重启/初始化中），等待退避重连");
         return 75;
     }
 
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < STARTUP_TRIES; i++) {
         g.dbtap_wake = g_api.ASensorManager_getDefaultSensorEx(g.mgr, TYPE_XIAOMI_DBTAP, true);
         g.dbtap_nonwake = g_api.ASensorManager_getDefaultSensorEx(g.mgr, TYPE_XIAOMI_DBTAP, false);
         if (!g.dbtap_wake && !g.dbtap_nonwake) {
@@ -2212,7 +2365,7 @@ static int run_daemon(void) {
             }
         }
         if (g.dbtap_wake || g.dbtap_nonwake) break;
-        sleep(2);
+        if (startup_wait(STARTUP_STEP_MS)) return 0;
     }
 
     if (!g.dbtap_wake && !g.dbtap_nonwake) {
@@ -2335,11 +2488,19 @@ static int run_daemon(void) {
             while ((cnt = g_api.ASensorEventQueue_getEvents(g.dbtap_q, evs, 8)) > 0) {
                 for (ssize_t i = 0; i < cnt; i++) {
                     if (evs[i].type != TYPE_XIAOMI_DBTAP) continue;
-                    int64_t age_ms = (now_boot_ns() - (int64_t)evs[i].timestamp) / 1000000LL;
-                    if (g.dbtap_active && !g_api.ASensor_isWakeUpSensor(g.dbtap_active) &&
-                        age_ms > STALE_EVENT_MS) {
+                    /* An event without a timestamp has no known age and is never filtered; a
+                     * slightly negative age (hub clock jitter) counts as 0. */
+                    int64_t age_ms = AGE_UNKNOWN;
+                    if (evs[i].timestamp > 0) {
+                        age_ms = (now_boot_ns() - (int64_t)evs[i].timestamp) / 1000000LL;
+                        if (age_ms < 0) age_ms = 0;
+                    }
+                    if (age_ms > STALE_EVENT_MS && g.dbtap_active &&
+                        !g_api.ASensor_isWakeUpSensor(g.dbtap_active)) {
+                        char pfx[96];
+                        snprintf(pfx, sizeof(pfx), "过期的敲击事件（%lldms 前产生）", (long long)age_ms);
                         g.counts.stale++;
-                        if (g.cfg.log) log_msg("忽略过期的敲击事件（%lldms 前）", (long long)age_ms);
+                        record_event(pfx, "忽略");
                         continue;
                     }
                     handle_tap((int)evs[i].data[0], false, age_ms);
@@ -2409,6 +2570,7 @@ static int run_daemon(void) {
             uint64_t exp = 0;
             ssize_t r = read(g.quiet_tfd, &exp, sizeof(exp));
             (void)r;
+            wl_acquire_ms(3000); /* the sensor change below talks to sensorservice */
             bool was_quiet = g.quiet_active;
             arm_quiet_timer();
             if (was_quiet != g.quiet_active) {
@@ -2440,7 +2602,7 @@ static int run_daemon(void) {
         }
         if (g.sim_pending && now >= g.sim_deadline_ms) {
             g.sim_pending = false;
-            handle_tap(g.sim_event, true, -1);
+            handle_tap(g.sim_event, true, AGE_UNKNOWN);
         }
     }
 }
@@ -2584,9 +2746,7 @@ int main(int argc, char **argv) {
         char out[2048];
         struct sbuf sb;
         sb_init(&sb, out, sizeof(out));
-        sb_printf(&sb, "{\"running\":false,\"version\":\"%s\",\"config\":", TAPTAP_VERSION);
-        cfg_to_json(&c, &sb);
-        sb_printf(&sb, "}\n");
+        status_offline_json(&sb, &c, false);
         fputs(out, stdout);
         return 1;
     }
@@ -2604,6 +2764,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(sub, "set") == 0 || strcmp(sub, "toggle") == 0) {
         struct config c;
+        int lk = cfg_lock(); /* until this process exits: load, change and save as one step */
         cfg_load(&c, NULL, 0);
         if (strcmp(sub, "toggle") == 0) {
             c.enabled = !c.enabled;
@@ -2624,6 +2785,7 @@ int main(int argc, char **argv) {
             printf("error: 无法写入 %s：%s\n", CONFIG_PATH, strerror(errno));
             return 1;
         }
+        cfg_unlock(lk);
         char resp[128];
         int rel = send_cmd("reload", resp, sizeof(resp), NULL, false);
         if (strcmp(sub, "toggle") == 0) {

@@ -48,5 +48,6 @@ fi
 
 ui_print " "
 ui_print "  本模块不挂载系统分区（skip_mount），支持原地热启停"
-ui_print "  ⚠ 临时 ROOT 设备切勿冷重启！请使用【软重启】或点模块「执行」按钮立即热启动"
+ui_print "  安装后重启生效；也可以在管理器里点本模块的「执行」按钮，不重启直接热启动"
+ui_print "  （如果 root 是临时的，重启前请改用软重启，冷重启会丢失 root）"
 ui_print "  在 KernelSU 管理器打开 WebUI 绑定动作或任意 App"
