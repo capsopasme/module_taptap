@@ -7,7 +7,9 @@
 //                      once, or empty for no answer (timeout path)
 //   FAKE_SENSOR_LOG    enable / disable calls are appended here
 //   FAKE_NO_WAKEUP=1   only the non-wake-up dbtap sensor exists
-//   FAKE_AGE_FILE      milliseconds each dbtap event is reported to have waited (default 0)
+//   FAKE_AGE_FILE      milliseconds each dbtap event is reported to have waited (default 0; negative: stamped in
+//                      the future; the word "zero": no timestamp at all)
+//   FAKE_NO_MGR_FILE   while this file exists, ASensorManager_getInstanceForPackage fails (sensorservice not up yet)
 #define _GNU_SOURCE
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -86,6 +88,8 @@ static void slog(const char *what, const ASensor *s) {
 
 ASensorManager *ASensorManager_getInstanceForPackage(const char *pkg) {
     (void)pkg;
+    const char *nm = getenv("FAKE_NO_MGR_FILE");
+    if (nm && access(nm, F_OK) == 0) return NULL;
     return &M;
 }
 
@@ -168,11 +172,14 @@ ssize_t ASensorEventQueue_getEvents(ASensorEventQueue *q, ASensorEvent *events, 
         events[got].data[0] = (float)(buf[0] - '0');
         {
             long age = 0;
+            char tok[32] = "";
             const char *ap = getenv("FAKE_AGE_FILE");
             FILE *af = ap ? fopen(ap, "r") : NULL;
-            if (af) { if (fscanf(af, "%ld", &age) != 1) age = 0; fclose(af); }
+            if (af) { if (fscanf(af, "%31s", tok) != 1) tok[0] = '\0'; fclose(af); }
+            age = atol(tok);
             struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
             events[got].timestamp = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec - age * 1000000LL;
+            if (strcmp(tok, "zero") == 0) events[got].timestamp = 0;  // an event without a timestamp
         }
         got++;
     }

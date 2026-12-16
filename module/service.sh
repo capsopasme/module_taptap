@@ -14,33 +14,74 @@ BIN="$MODDIR/bin/taptapd"
 # Wait for Android boot completion (already 1 during soft-reboot / hot-start)
 until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 
-# Single-instance guard: prevent dual service.sh after soft-reboot or hot-update
+# pid of the running `taptapd daemon`. Not `pidof | head -1`: short-lived CLI calls of the same
+# binary (WebUI polling `taptapd status`) have the same name.
+daemon_pid() {
+  for p in $(pidof taptapd 2>/dev/null); do
+    case $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) in
+      *" daemon "*)
+        echo "$p"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Removes the PID file only if it still names this shell: a replaced supervisor must not delete
+# the file of the one that took over.
+own_pidfile_cleanup() {
+  if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
+    rm -f "$PIDFILE"
+  fi
+}
+
+# Gets rid of an old supervisor and its daemon. SIGTERM reaches a shell only when its foreground
+# child returns, so the daemon is asked to quit as well; whatever does not react in 3 s is killed.
+stop_old() {
+  kill "$1" 2>/dev/null
+  "$BIN" quit >/dev/null 2>&1
+  i=0
+  while [ "$i" -lt 15 ]; do
+    if [ ! -d "/proc/$1" ] && ! daemon_pid >/dev/null; then
+      break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if dp=$(daemon_pid); then
+    kill -9 "$dp" 2>/dev/null
+  fi
+  if [ -d "/proc/$1" ]; then
+    kill -9 "$1" 2>/dev/null
+  fi
+  if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$1" ]; then
+    rm -f "$PIDFILE"
+  fi
+}
+
+# Single-instance guard: prevent a second service.sh after a soft reboot or a hot start.
+# (The daemon's control socket is the real guard: a second daemon exits 0 at once.)
 if [ -f "$PIDFILE" ]; then
   old_pid=$(cat "$PIDFILE" 2>/dev/null)
   if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && [ -d "/proc/$old_pid" ]; then
     old_cmd=$(tr '\0' ' ' <"/proc/$old_pid/cmdline" 2>/dev/null)
     case "$old_cmd" in
       *taptap*service.sh*)
-        # Check if live daemon is healthy and running the current (non-deleted) binary
-        if "$BIN" ping >/dev/null 2>&1; then
-          dpid=$(pidof taptapd 2>/dev/null | awk '{print $1}')
-          exe_link=$(readlink "/proc/$dpid/exe" 2>/dev/null)
-          case "$exe_link" in
-            "" | *"(deleted)"*)
-              # Binary was updated in-place: cleanly replace old supervisor + daemon
-              kill "$old_pid" 2>/dev/null
-              "$BIN" quit >/dev/null 2>&1
-              sleep 1
+        if dpid=$(daemon_pid) && "$BIN" ping >/dev/null 2>&1; then
+          case "$(readlink "/proc/$dpid/exe" 2>/dev/null)" in
+            *"(deleted)"*)
+              # The binary was replaced in place: swap supervisor and daemon
+              stop_old "$old_pid"
               ;;
             *)
-              # Existing supervisor and current binary are healthy: nothing to do
+              # A supervisor with a daemon that answers: nothing to do
               exit 0
               ;;
           esac
         else
-          # Old supervisor is stuck/stale: replace it cleanly
-          kill "$old_pid" 2>/dev/null
-          sleep 1
+          # No daemon, or one that does not answer (hung): replace both
+          stop_old "$old_pid"
         fi
         ;;
     esac
@@ -48,7 +89,9 @@ if [ -f "$PIDFILE" ]; then
 fi
 
 echo "$$" >"$PIDFILE"
-trap 'rm -f "$PIDFILE"' EXIT INT TERM HUP
+# TERM / INT / HUP end the supervisor (a trap that only cleaned up would let the loop go on)
+trap 'exit 0' INT TERM HUP
+trap own_pidfile_cleanup EXIT
 
 crashes=0
 backoff=1

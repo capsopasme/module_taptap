@@ -28,6 +28,7 @@ SOCK = f"taptapd-it-{os.getpid()}"
 FIFO, POCKET, CMDLOG, SENSORLOG, AGE = (f"{T}/{n}" for n in ("tap.fifo", "pocket", "cmd.log", "sensor.log", "age"))
 SYS, DATA = f"{T}/root", f"{T}/data"
 HANG = "sleep 37"  # the fake cmd hangs in this; nothing may be left of it
+HANG_HAPTIC = "sleep 38"  # ... and the fake vibrator in this
 fails = 0
 
 
@@ -67,14 +68,16 @@ def build():
     os.makedirs(os.path.dirname(BIN))
     subprocess.run([cc, *common, "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     f'-DDATA_DIR="{DATA}"', f'-DSYS_ROOT="{SYS}"', f'-DCMD_BIN="{T}/cmd"', f'-DSOCK_NAME="{SOCK}"',
-                    f'-DMODULES_DIR="{T}/modules"', "-o", BIN, f"{ROOT}/src/taptapd.c", "-ldl"], check=True)
+                    f'-DMODULES_DIR="{T}/modules"', "-DSTARTUP_STEP_MS=200", "-DSTARTUP_TRIES=10", "-o", BIN, os.environ.get("TAPTAP_SRC", f"{ROOT}/src/taptapd.c"), "-ldl"], check=True)
 
 
 def setup_fs():
     write(f"{T}/cmd", f"""#!/bin/sh
 echo "$*" >> "$FAKE_CMD_LOG"
 case "$*" in *start-activity*) [ -f "$FAKE_DIR/fail_start" ] && exit 255 ;; esac
+case "$*" in *dismiss-keyguard*) [ -f "$FAKE_DIR/fail_unlock" ] && exit 3 ;; esac
 case "$*" in *media_session*) [ -f "$FAKE_DIR/hang" ] && exec {HANG} ;; esac
+case "$*" in *vibrator_manager*) [ -f "$FAKE_DIR/hang_haptic" ] && exec {HANG_HAPTIC} ;; esac
 exit 0
 """)
     os.chmod(f"{T}/cmd", 0o755)
@@ -149,6 +152,15 @@ def executed(n):
     return lambda s: s["counts"]["executed"] == n and idle(s)
 
 
+_exp = [0]
+
+
+def nx(extra=1):
+    """the executed counter after `extra` more successful actions (the checks need not renumber)"""
+    _exp[0] += extra
+    return _exp[0]
+
+
 def description():
     return [l for l in read(PROP).splitlines() if l.startswith("description=")][0]
 
@@ -182,7 +194,7 @@ def main():
         reset()
         write(f"{SYS}/sys/power/wake_unlock", "")
         tap(2)
-        s = wait_for(executed(1))
+        s = wait_for(executed(nx()))
         check(cmds() == ["activity broadcast --user current -a io.github.capsopasme.assistant.action.OCR "
                          "-p io.github.capsopasme.assistant -f 0x10000000"], "one broadcast to Assistant")
         check("vibrator_manager synced -f prebaked 0" in read(CMDLOG), "haptic prebaked 0")
@@ -193,28 +205,44 @@ def main():
         print("screen on, triple tap → WeChat scan, then dismiss-keyguard (the screen may be on at the lock screen)")
         reset()
         tap(3)
-        s = wait_for(executed(2))
+        s = wait_for(executed(nx()))
         c = cmds()
         check(len(c) == 2 and "start-activity" in c[0] and "com.tencent.mm/.plugin.scanner.ui.BaseScanUI" in c[0] and "-f 0x14800000" in c[0]
               and c[1] == "window dismiss-keyguard", f"steps {c}")
         cli("set", "OFF_UNLOCK=wake_only")
         reset()
         tap(3)
-        s = wait_for(executed(3))
+        s = wait_for(executed(nx()))
         check(len(cmds()) == 1 and "start-activity" in cmds()[0], "OFF_UNLOCK=wake_only: no unlock step on the lock screen either")
         cli("set", "OFF_UNLOCK=unlock_first")
         reset()
         tap(3)
-        s = wait_for(executed(4))
+        s = wait_for(executed(nx()))
         c = cmds()
         check(len(c) == 2 and c[0] == "window dismiss-keyguard" and "start-activity" in c[1], f"unlock_first: unlock, then start {c}")
         cli("set", "OFF_UNLOCK=preload")
+        write(f"{T}/fail_unlock", "")
+        reset()
+        n0 = status()["counts"]
+        tap(3)
+        s = wait_for(lambda s: s["counts"]["executed"] == n0["executed"] + 1 and idle(s))
+        check(s["counts"]["failed"] == n0["failed"] and "完成" in s["last"] and "请求解锁退出码 3，已忽略" in s["last"],
+              "preload: a failing dismiss-keyguard does not make the action fail: " + s["last"])
+        cli("set", "OFF_UNLOCK=unlock_first")
+        reset()
+        tap(3)
+        s = wait_for(lambda s: s["counts"]["failed"] == n0["failed"] + 1 and idle(s))
+        check(len(cmds()) == 1 and "失败" in s["last"], "unlock_first: it is a failure, and the app is not started: " + s["last"])
+        os.remove(f"{T}/fail_unlock")
+        cli("set", "OFF_UNLOCK=preload")
+        s = wait_for(idle)
+        nx()  # the preload action that ignored its failing unlock
 
         print("screen off, double tap, not in pocket → wake, Alipay pay code, unlock")
         screen(False)
         reset()
         tap(2)
-        s = wait_for(executed(5))
+        s = wait_for(executed(nx()))
         c = cmds()
         check(len(c) == 3 and c[0] == "input keyevent 224" and "FastStartActivity" in c[1]
               and "alipayss://platformapi/startapp?appId=20000056&source=shortcut" in c[1] and c[2] == "window dismiss-keyguard", f"steps {c}")
@@ -235,7 +263,7 @@ def main():
         pocket("")
         t0 = time.time()
         tap(3)
-        s = wait_for(executed(6))
+        s = wait_for(executed(nx()))
         check(cmds() == ["media_session dispatch play-pause"], "play/pause, no wake / unlock")
         check(0.3 < time.time() - t0 < 1.5 and "无数据" in s["last"], f"after ~400 ms: {s['last']}")
         pocket("5.00")
@@ -258,14 +286,14 @@ def main():
         screen(False)
         reset()
         rc, out = cli("sim", "3", "1")
-        s = wait_for(executed(7), 8)
+        s = wait_for(executed(nx()), 8)
         check(cmds() == ["media_session dispatch play-pause"] and "模拟" in s["last"], "sim 3 after 1 s: " + s["last"])
         rc, out = cli("test", "ocr")
         check(rc == 2 and "息屏" in out, "test ocr refused with the screen off")
         screen(True)
         reset()
         rc, out = cli("test", "alipay_scan")
-        s = wait_for(executed(8))
+        s = wait_for(executed(nx()))
         check(rc == 0 and "alipay" in " ".join(cmds()).lower(), "test alipay_scan")
 
         print("no screen-off binding → non-wakeup sensor; its stale taps are dropped")
@@ -279,12 +307,12 @@ def main():
         write(AGE, "60000")  # the hub held this tap for a minute while the phone slept
         tap(2)
         s = wait_for(lambda s: s["counts"]["stale"] == 1, 4)
-        check(s["counts"]["stale"] == 1 and s["counts"]["executed"] == 8 and cmds() == [], "a 60 s old tap is ignored")
+        check(s["counts"]["stale"] == 1 and s["counts"]["executed"] == _exp[0] and cmds() == [], "a 60 s old tap is ignored")
         _, out = cli("log", "3")
-        check("忽略过期的敲击事件" in out, "and logged")
+        check("过期的敲击事件（60000ms 前产生）" in out and "忽略" in out, "and logged")
         write(AGE, "700")  # slow but plausible: still counts
         tap(2)
-        s = wait_for(executed(9))
+        s = wait_for(executed(nx()))
         check(len(cmds()) == 1 and "事件延迟 7" in s["last"], "a 700 ms old tap still runs: " + s["last"])
         write(AGE, "0")
         screen(False)
@@ -299,9 +327,26 @@ def main():
         reset()
         write(AGE, "60000")
         tap(2)
-        s = wait_for(executed(10), 3)
-        check(s["counts"]["executed"] == 10, "wake-up events are never filtered")
+        s = wait_for(executed(nx()), 3)
+        check(s["counts"]["executed"] == _exp[0], "wake-up events are never filtered")
         write(AGE, "0")
+
+        print("event timestamps: unknown or slightly in the future")
+        cli("set", "OFF_DOUBLE=none", "OFF_TRIPLE=none")
+        wait_for(lambda s: s["sensor"]["mode"] == "non_wakeup", 3)
+        reset()
+        write(AGE, "zero")  # no timestamp at all: its age is unknown, not "since boot"
+        tap(2)
+        s = wait_for(executed(nx()))
+        check(len(cmds()) == 1 and s["counts"]["stale"] == 1 and "事件延迟" not in s["last"], "no timestamp: not dropped, no latency shown: " + s["last"])
+        reset()
+        write(AGE, "-30")  # the hub clock a little ahead of ours
+        tap(2)
+        s = wait_for(executed(nx()))
+        check(len(cmds()) == 1 and "事件延迟 0ms" in s["last"], "a negative age is shown as 0 ms: " + s["last"])
+        write(AGE, "0")
+        cli("set", "OFF_DOUBLE=alipay_pay", "OFF_TRIPLE=play_pause")
+        wait_for(lambda s: s["sensor"]["mode"] == "wakeup", 3)
 
         print("quiet hours")
         start = time.strftime("%H:%M", time.localtime(time.time() - 3600))
@@ -310,16 +355,22 @@ def main():
         s = wait_for(lambda s: s["quiet_active"], 3)
         check(s["quiet_active"] and s["sensor"]["mode"] == "quiet" and not s["sensor"]["registered"], "inside the window: sensor unregistered")
         check("夜间休眠中" in description(), "module.prop: " + description())
+        cli("toggle")  # paused inside the window: no reason to wake the phone at its edges
+        s = wait_for(lambda s: s["sensor"]["mode"] == "paused", 3)
+        check(not s["quiet_active"] and not s["quiet_timer_armed"], "paused: no alarm armed")
+        cli("toggle")
+        s = wait_for(lambda s: s["quiet_active"], 3)
+        check(s["quiet_active"] and s["quiet_timer_armed"], "resumed: alarm armed again")
         cli("set", "QUIET_HOURS=none")
         s = wait_for(lambda s: not s["quiet_active"], 3)
-        check(s["sensor"]["registered"] and s["sensor"]["mode"] == "wakeup", "window removed: registered again")
+        check(s["sensor"]["registered"] and s["sensor"]["mode"] == "wakeup" and not s["quiet_timer_armed"], "window removed: registered again, no alarm")
 
         print("app actions")
         rc, out = cli("set", "ON_DOUBLE=app:com.tencent.mm/.ui.LauncherUI@999")
         check(rc == 0, "bind a dual app")
         reset()
         tap(2)
-        s = wait_for(executed(11))
+        s = wait_for(executed(nx()))
         check(cmds()[0] == "activity start-activity --user 999 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
                            "-n com.tencent.mm/.ui.LauncherUI -f 0x10200000" and cmds()[-1] == "window dismiss-keyguard", f"steps {cmds()}")
         rc, out = cli("set", "ON_TRIPLE=app:com.a.b;reboot")
@@ -351,6 +402,36 @@ def main():
         orphans = subprocess.run(["pgrep", "-f", HANG], capture_output=True).stdout.strip()
         check(orphans == b"", "the hung step's whole process group is gone")
         screen(True)
+
+        print("a hung vibration is ended when the next action starts")
+        write(f"{T}/hang_haptic", "")
+        reset()
+        tap(2)
+        wait_for(executed(nx()))
+        tap(2)
+        wait_for(executed(nx()))
+        alive = subprocess.run(["pgrep", "-fc", HANG_HAPTIC], capture_output=True, text=True).stdout.strip()
+        check(alive == "1", f"only the newest vibration is still running ({alive})")
+        time.sleep(4.5)
+        alive = subprocess.run(["pgrep", "-fc", HANG_HAPTIC], capture_output=True, text=True).stdout.strip()
+        check(alive == "0", f"and its own timeout ends that one too ({alive})")
+        os.remove(f"{T}/hang_haptic")
+
+        print("config writes from several processes at once")
+        lost = 0
+        for r in range(15):
+            kvs = [("TOUCH_DEBOUNCE_MS", str(100 + r)), ("POCKET_TIMEOUT_MS", str(100 + r)), ("HAPTIC_EFFECT", str(r + 1)),
+                   ("HAPTIC", str(r % 2)), ("TOUCH_CHECK", str((r + 1) % 2)), ("POCKET_CHECK", str(r % 2))]
+            ps = [subprocess.Popen([BIN, "set", f"{k}={v}"], env=env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  for k, v in kvs]
+            rcs = [p.wait(timeout=30) for p in ps]
+            _, out = cli("get")
+            j = json.loads(out.strip().splitlines()[0])
+            if any(rc != 0 for rc in rcs) or any(str(j[k]) != v for k, v in kvs):
+                lost += 1
+        check(lost == 0, f"6 simultaneous `set` x 15 rounds: {lost} rounds lost an update or failed")
+        check(not os.path.exists(f"{DATA}/config.conf.tmp"), "no temporary file left behind")
+        cli("set", "HAPTIC=1", "TOUCH_CHECK=1", "POCKET_CHECK=1", "HAPTIC_EFFECT=0", "TOUCH_DEBOUNCE_MS=1000", "POCKET_TIMEOUT_MS=400")
 
         print("log ring and flash")
         _, out = cli("log", "5")
@@ -386,4 +467,5 @@ def main():
     return 1 if fails else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

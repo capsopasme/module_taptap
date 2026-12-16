@@ -379,7 +379,7 @@ function setSelectValue(slotKey, val) {
   }
   if (document.activeElement !== sel) sel.value = val || 'none';
   const a = parseAppSpec(val);
-  $('hint_' + slotKey).textContent = a ? (a.pkg + (a.hasUser && a.userId === 999 ? ' · 双开' : '')) : '';
+  $('hint_' + slotKey).textContent = a ? (a.pkg + (a.hasUser ? (a.userId === 999 ? ' · 双开' : ' · 用户 ' + a.userId) : '')) : '';
 }
 
 async function refresh() {
@@ -450,7 +450,7 @@ function render() {
   $('c_dbl').textContent = n.double ?? '-';
   $('c_tpl').textContent = n.triple ?? '-';
   $('c_exec').textContent = n.executed ?? '-';
-  $('c_block').textContent = n.touch === undefined ? '-' : (n.touch + n.pocket);
+  $('c_block').textContent = n.touch === undefined ? '-' : (n.touch + n.pocket + (n.stale || 0));
   $('last').textContent = s.last ? '最近：' + s.last + (s.last_ago >= 0 ? '（' + ago(s.last_ago) + '）' : '') : '';
 
   for (const k of SLOTS) setSelectValue(k, c[k] || 'none');
@@ -484,14 +484,21 @@ function render() {
   $('warn').innerHTML = w.map(x => '⚠ ' + esc(x)).join('<br>');
 }
 
-async function setKV(key, val, okMsg) {
+// One `taptapd set` at a time, in the order of the clicks: each reads, changes and rewrites
+// the whole config file, so quick successive toggles must not run side by side.
+let kvQueue = Promise.resolve();
+function setKV(key, val, okMsg) {
   pending++; gen++;
-  let r;
-  try { r = await exec(CLI + ' set ' + shQuote(key + '=' + val)); } finally { pending--; gen++; }
-  const msg = (r.out || r.err).trim();
-  if (r.code !== 0) toast('失败：' + (msg.replace(/^error:\s*/, '') || r.code));
-  else if (okMsg) toast(okMsg);
-  refresh();
+  const job = async () => {
+    let r;
+    try { r = await exec(CLI + ' set ' + shQuote(key + '=' + val)); } finally { pending--; gen++; }
+    const msg = (r.out || r.err).trim();
+    if (r.code !== 0) toast('失败：' + (msg.replace(/^error:\s*/, '') || r.code));
+    else if (okMsg) toast(okMsg);
+    refresh();
+  };
+  kvQueue = kvQueue.then(job, job);
+  return kvQueue;
 }
 
 for (const k of SLOTS) $(k).onchange = e => setKV(k, e.target.value, '已保存');

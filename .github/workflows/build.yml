@@ -32,6 +32,8 @@ jobs:
           scripts/test-host.sh
           # the daemon refuses to run, and its socket to answer, unless root
           sudo -E env "PATH=$PATH" python3 tests/integration.py
+          # service.sh with the real daemon: single instance, start-up, replacing a hung daemon
+          sudo -E env "PATH=$PATH" python3 tests/supervisor.py
           # service.sh: restart back-off, crash limit (writes /dev/taptap_svc.pid)
           sudo tests/service-test.sh
 
