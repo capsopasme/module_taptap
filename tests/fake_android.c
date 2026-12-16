@@ -1,11 +1,13 @@
 // Fake libandroid for the host integration test (tests/integration.py): ALooper on epoll and
-// the three sensors taptapd uses.
+// the sensors taptapd uses. Built as libandroid.so; the daemon loads it with dlopen, as it
+// loads the real one on the phone.
 //
 //   FAKE_TAP_FIFO      FIFO; each line "2" / "3" written to it becomes one dbtap event
 //   FAKE_POCKET_FILE   read each time the pocket sensor is enabled: a distance to report at
 //                      once, or empty for no answer (timeout path)
 //   FAKE_SENSOR_LOG    enable / disable calls are appended here
 //   FAKE_NO_WAKEUP=1   only the non-wake-up dbtap sensor exists
+//   FAKE_AGE_FILE      milliseconds each dbtap event is reported to have waited (default 0)
 #define _GNU_SOURCE
 #include <android/looper.h>
 #include <android/sensor.h>
@@ -17,6 +19,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 struct ALooper {
     int ep;
@@ -163,6 +166,14 @@ ssize_t ASensorEventQueue_getEvents(ASensorEventQueue *q, ASensorEvent *events, 
         events[got].version = sizeof events[got];
         events[got].type = 33171045;
         events[got].data[0] = (float)(buf[0] - '0');
+        {
+            long age = 0;
+            const char *ap = getenv("FAKE_AGE_FILE");
+            FILE *af = ap ? fopen(ap, "r") : NULL;
+            if (af) { if (fscanf(af, "%ld", &age) != 1) age = 0; fclose(af); }
+            struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
+            events[got].timestamp = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec - age * 1000000LL;
+        }
         got++;
     }
     return (ssize_t)got;

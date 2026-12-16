@@ -14,7 +14,7 @@ mkdir -p build
 	-ffunction-sections -fdata-sections \
 	-Wl,--gc-sections -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack \
 	-Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 \
-	-o build/taptapd src/*.c -landroid
+	-o build/taptapd src/taptapd.c -ldl
 "$TC/llvm-strip" --strip-all build/taptapd
 
 VERSION=$(sed -n 's/^version=//p' module/module.prop)

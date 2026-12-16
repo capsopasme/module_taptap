@@ -25,13 +25,15 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: shellcheck
-        run: shellcheck -s sh module/*.sh scripts/*.sh
+        run: shellcheck -s sh module/*.sh scripts/*.sh tests/*.sh
 
       - name: host tests
         run: |
           scripts/test-host.sh
           # the daemon refuses to run, and its socket to answer, unless root
           sudo -E env "PATH=$PATH" python3 tests/integration.py
+          # service.sh: restart back-off, crash limit (writes /dev/taptap_svc.pid)
+          sudo tests/service-test.sh
 
       - name: build
         run: |

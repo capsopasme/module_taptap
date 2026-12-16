@@ -19,7 +19,7 @@ done
 
 "$MODPATH/bin/taptapd" version >/dev/null 2>&1 || abort "! taptapd 无法在此设备上运行"
 
-# the hardware check needs the sensor service: only when installing from a running system
+# Hardware probe needs sensorservice: only when installing from a running system
 if [ "$(getprop sys.boot_completed)" = "1" ]; then
   OUT="$MODPATH/.probe"
   "$MODPATH/bin/taptapd" probe >"$OUT" 2>&1
@@ -40,13 +40,13 @@ fi
 mkdir -p "$DATA"
 chmod 0700 "$DATA"
 if [ -f "$DATA/config.conf" ]; then
-  ui_print "- 保留现有配置 $DATA/config.conf"
+  ui_print "- 保留现有配置 $DATA/config.conf（自动启用纯内存零闪存日志）"
 else
-  ui_print "- 首次启动时生成默认配置：亮屏 双击识别屏幕文字 / 三击微信扫一扫，"
-  ui_print "  息屏 双击支付宝付款码 / 三击播放暂停（WebUI 里可改）"
+  ui_print "- 首次启动将生成默认配置：亮屏 双击识别文字 / 三击微信扫一扫，"
+  ui_print "  息屏 双击支付宝付款码 / 三击播放暂停（WebUI 可绑定任意应用与双开）"
 fi
 
 ui_print " "
-ui_print "  在 KernelSU 管理器打开本模块的 WebUI 绑定动作；「执行」按钮 = 暂停 / 恢复"
-ui_print "  命令行：/data/adb/modules/taptap/bin/taptapd status | set | test | log"
-ui_print "  重启后生效"
+ui_print "  本模块不挂载系统分区（skip_mount），支持原地热启停"
+ui_print "  ⚠ 临时 ROOT 设备切勿冷重启！请使用【软重启】或点模块「执行」按钮立即热启动"
+ui_print "  在 KernelSU 管理器打开 WebUI 绑定动作或任意 App"
