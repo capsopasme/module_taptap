@@ -179,6 +179,9 @@ ssize_t ASensorEventQueue_getEvents(ASensorEventQueue *q, ASensorEvent *events, 
             age = atol(tok);
             struct timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts);
             events[got].timestamp = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec - age * 1000000LL;
+            // a freshly booted CI VM can have less uptime than the age asked for: stay positive, or the
+            // event would count as "no timestamp"
+            if (events[got].timestamp <= 0) events[got].timestamp = 1;
             if (strcmp(tok, "zero") == 0) events[got].timestamp = 0;  // an event without a timestamp
         }
         got++;
